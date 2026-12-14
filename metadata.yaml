@@ -1,9 +1,9 @@
 name: astrbot_plugin_linggan
 display_name: 灵感库 · 日程穿搭与自拍
 author: xuanc1120-prog
-version: "v1.0.0rc2"
+version: "v1.0.0rc3"
 astrbot_version: ">=4.28.2,<5"
 category: media
 tags: [自拍, 穿搭, 日程, 摄影]
 short_desc: 为角色自拍挑选穿搭、动作和光线，减少连续拍摄时的重复。
-desc: 支持本地试拍、自定义素材库和日程穿搭建议。配合 Gitee AI Image 使用时，可在单人新照生成前用当前聊天模型优化一次提示词。
+desc: 内置 1,785 条文字素材，支持本地试拍、自定义素材库和日程穿搭建议。配合 Gitee AI Image 使用时，可在单人新照生成前用当前聊天模型优化一次提示词。

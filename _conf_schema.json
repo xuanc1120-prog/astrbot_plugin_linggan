@@ -31,7 +31,7 @@
   "auto_update": {
     "type": "bool",
     "description": "每月更新当前素材源",
-    "hint": "默认关闭。启用后每个自然月首次检查时更新一次。仅启用 PoseWear 文字索引时才联网。配置变更后重载。",
+    "hint": "默认关闭。开启后每自然月尝试更新一次。只有同时启用联网更新时才访问素材站，关闭时只重读本地文件。更改后请重载。",
     "default": false
   },
   "max_level": {
@@ -48,7 +48,7 @@
   "posewear_sync": {
     "type": "bool",
     "default": false,
-    "description": "使用 PoseWear 文字索引",
-    "hint": "请确认有权使用该来源再启用。重载后发 /灵感更新 同步文字，开启月度更新时也会自动同步。仅访问 posewear.pages.dev，不下载图片；独立缓存，关闭后重载恢复原本地库。"
+    "description": "联网更新 PoseWear 文字索引",
+    "hint": "内置 1,785 条文字素材，无需先同步。打开后优先读取独立缓存，发送 /灵感更新 时联网，失败保留现有素材。关闭并重载后优先使用 custom.json，否则使用内置完整库。"
   }
 }

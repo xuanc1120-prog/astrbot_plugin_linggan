@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from .features import Indexed
 
-BUNDLE = Path(__file__).with_name("starter.json")
+BUNDLE = Path(__file__).with_name("bundled_catalog.json")
 ANGLES = {
     "正面平视": "front view",
     "侧面平视": "side view",
