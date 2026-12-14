@@ -343,7 +343,7 @@ class Linggan(Star):
         )
         last = describe(recent[-1]) if recent else "暂无"
         yield event.plain_result(
-            f"灵感库 v1.0.0rc3 · 姿势 {len(data['poses'])} / 穿搭 {len(data['clothes'])} / 表情 {len(data['faces'])} / 光线 {len(data['lights'])}\n"
+            f"灵感库 v1.0 · 姿势 {len(data['poses'])} / 穿搭 {len(data['clothes'])} / 表情 {len(data['faces'])} / 光线 {len(data['lights'])}\n"
             f"其中成人向姿势 {len(data['mature'])} / 穿搭 {sum(c in ('内衣', '性感') for _, c, _ in data['clothes'])}\n"
             f"多维特征 {sum(len(t) for t in data.features.tags.values())} 条（本地补算 {data.features.rebuilt}） · MMR 多样性筛选\n"
             f"素材来源 {self.material} · 自动更新 {policy}\n"
@@ -379,7 +379,7 @@ class Linggan(Star):
         self.limit(opts)
         shots, clothes = self.options(event, moment, opts, preview=True)
         lines = [
-            "灵感库 v1.0.0rc3 · 本地候选预览（不调用模型、不出图、不计入实拍历史）",
+            "灵感库 v1.0 · 本地候选预览（不调用模型、不出图、不计入实拍历史）",
             f"本次选材等级 {opts['level']}",
             state(moment),
         ]

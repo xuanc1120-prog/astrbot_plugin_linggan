@@ -1,7 +1,7 @@
 name: astrbot_plugin_linggan
 display_name: 灵感库 · 日程穿搭与自拍
 author: xuanc1120-prog
-version: "v1.0.0rc3"
+version: "v1.0"
 astrbot_version: ">=4.28.2,<5"
 category: media
 tags: [自拍, 穿搭, 日程, 摄影]
