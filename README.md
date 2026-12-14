@@ -142,8 +142,18 @@ https://github.com/xuanc1120-prog/astrbot_plugin_linggan
 
 ## 素材来源与许可
 
-本插件与 [PoseWear](https://github.com/atuizz/posewear#素材来源与许可) 无隶属关系。内置文字快照见 `bundled_catalog.json`，本地计算的分类特征见 `features.json`。姿势和服装来自 [ギア](https://x.com/giaaibusi)，表情来源为 WaveSpeed AI Emotion Gallery，光影来源为 Shisei。
+本插件为独立项目，与 [PoseWear](https://github.com/atuizz/posewear#素材来源与许可) 及其上游作者无隶属关系。插件随包提供文字索引（`bundled_catalog.json`）及本地计算的分类特征（`features.json`），不包含原图库图片。
 
-仓库 MIT 许可适用于插件代码，不代表第三方素材已取得相同许可。尚未确认上游对完整文字索引再分发的许可范围。使用、转载或商用前请查阅原作者条款并确认授权。用于实拍的候选文字会传给已配置的聊天服务。
+根据 PoseWear 的来源说明，姿势与服装素材来自 [ギア](https://x.com/giaaibusi)，表情素材来自 WaveSpeed AI Emotion Gallery，光影素材来自 Shisei。
 
-同步只请求 PoseWear 的公开页面、脚本和相关 JSON，不执行远端脚本、不下载图库照片，不向素材站发送聊天内容。站点可见常规网络请求信息。素材站的文件结构发生变化时，同步可能暂时失效。
+### 免责声明
+
+本项目的 [MIT 许可证](LICENSE) 适用于插件代码。项目维护者不主张对第三方提示词、译文或原始素材集合享有专有权利，也无权代替相关权利人授予许可。
+
+**本项目尚未确认完整文字索引的再分发授权范围。** 公开可访问、免费提供、注明出处和本声明均不能替代必要的授权。提取、转载、再分发或商用相关内容前，请查阅对应来源的使用条款，并在需要时取得许可。
+
+**权利反馈** · 如果你认为某条素材的署名有误或其使用涉及你的权益，请通过 [GitHub Issues](https://github.com/xuanc1120-prog/astrbot_plugin_linggan/issues/new) 提供素材类别、条目编号或原文片段、来源链接及希望采取的处理方式，便于维护者核实并更正署名、替换或移除相关内容。Issue 对公众可见，请勿上传身份证件、私人联系方式或未公开的授权文件。
+
+### 联网与数据使用
+
+同步时，插件只请求 PoseWear 的公开页面、脚本和相关 JSON，不执行远端脚本、不下载图库照片，也不向素材站发送聊天内容。站点可见常规网络请求信息。素材站的文件结构发生变化时，同步可能暂时失效。实拍时，入选的候选文字会发送给已配置的聊天服务。
