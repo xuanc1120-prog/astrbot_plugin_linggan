@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+.pytest_cache/
+.ruff_cache/
+history.json
+custom.json
+catalog.json
+last_auto_month.txt
+
+posewear-text.json
+posewear-text.tmp
+last_sync_month.txt
+index.json
