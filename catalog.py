@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+
 from .features import Indexed
 
 BUNDLE = Path(__file__).with_name("bundled_catalog.json")
@@ -38,14 +39,30 @@ def selected_text(data, shots, clothes):
         angle = next(
             (a for a in item.get("angles", []) if a.get("en") == ANGLES.get(view)), None
         )
-        if angle:
+        if view and angle:
             out["angle"] = angle
         return out
 
     full = []
     for shot in shots:
         view = shot["view"]
-        row = {k: shot[k] for k in ("view", "frame", "composition") if shot.get(k)}
+        row = {
+            k: shot[k]
+            for k in (
+                "level",
+                "scene",
+                "place",
+                "facing",
+                "method",
+                "view",
+                "frame",
+                "composition",
+                "layout",
+                "gaze",
+                "atmosphere",
+            )
+            if shot.get(k)
+        }
         key = shot["id"]
         if key:
             row["pose"] = expand(src["poses"].get(key) or src["depths"][key], view)
@@ -58,7 +75,15 @@ def selected_text(data, shots, clothes):
         if shot["light_id"]:
             row["light"] = expand(src["lights"][shot["light_id"]], view)
         full.append(row)
-    return full, [expand(src["costumes"][key]) for key, _ in clothes]
+    looks = []
+    for key, _ in clothes:
+        item = expand(src["costumes"][key])
+        tags = data.semantic["costumes"][key]
+        for field in ("style", "structure"):
+            if tags.get(field):
+                item[field] = tags[field]
+        looks.append(item)
+    return full, looks
 
 
 def compile_catalog(raw):
@@ -124,7 +149,12 @@ def read_file(path):
     if isinstance(raw, dict) and "source" in raw:
         from .text_source import from_local
 
-        return from_local(raw)
+        data = from_local(raw)
+        if path == BUNDLE:
+            from .taxonomy import BUNDLED_VERSION
+
+            data.catalog_version = BUNDLED_VERSION
+        return data
     return compile_catalog(raw)
 
 

@@ -1,12 +1,9 @@
-"""Optional, text-only catalog adapter. No images or chat data."""
+"""Normalize text from bundled, cached or packaged catalogs without network I/O."""
 
-import asyncio
-import hashlib
 import re
-import json
+
 from .features import Indexed
 
-SITE = "https://posewear.pages.dev"
 SOURCES = ("costumes", "poses", "depths", "expressions", "lights")
 # Keep the publisher's prompt fields verbatim, independently of ranking labels.
 FORMAT = 6
@@ -211,45 +208,3 @@ def index(data):
     result = Indexed(data)
     result["soft"] = SOFT.intersection(data["mature"])
     return result
-
-
-async def update(cache):
-    import httpx
-
-    async with httpx.AsyncClient(
-        base_url=SITE, timeout=12, follow_redirects=False
-    ) as client:
-
-        async def read(path):
-            buf = bytearray()
-            async with client.stream("GET", path) as response:
-                response.raise_for_status()
-                async for part in response.aiter_bytes():
-                    buf.extend(part)
-                    if len(buf) > 6_000_000:
-                        raise ValueError("资源过大")
-            return bytes(buf)
-
-        home = (await read("/")).decode()
-        app = re.search(r"/assets/app\.[0-9a-f]+\.js", home)
-        if not app:
-            raise ValueError("官网目录格式有变化")
-        script = (await read(app[0])).decode()
-        raw = {}
-        for name in SOURCES:
-            path = re.search(r"/assets/" + name + r"\.([0-9a-f]{8,64})\.json", script)
-            if not path:
-                raise ValueError("索引路径缺失")
-            content = await read(path[0])
-            if not hashlib.sha256(content).hexdigest().startswith(path[1]):
-                raise ValueError("素材索引校验失败")
-            raw[name] = json.loads(content)
-    data = await asyncio.to_thread(normalize, raw)
-    snapshot = await asyncio.to_thread(index, data)
-    encoded = json.dumps(data, ensure_ascii=False).encode("utf8")
-    if len(encoded) > 6000000:
-        raise ValueError("索引过大")
-    temp = cache.with_suffix(".tmp")
-    temp.write_bytes(encoded)
-    temp.replace(cache)
-    return snapshot

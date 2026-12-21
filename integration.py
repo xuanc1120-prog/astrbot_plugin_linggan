@@ -1,114 +1,123 @@
-"""Per-request extension for the existing Gitee tool. No global registration."""
+"""Extend only the current request. Never modify global registrations."""
 
+import json
 from copy import copy, deepcopy
 from functools import wraps
-import json
+
+from .adapters import duplicates, identify
+from .preferences import OPTIONS, decode_options, prepare
+from .taxonomy import DIMENSIONS
 
 FIELD = "linggan"
-GUIDE = """<linggan_v6>仅决定拍 Bot 单人新照时，在同一次 aiimg_generate 调用中填 linggan。结合上下文、人设和气氛定级，明确要求优先。prompt 写成可独立使用的照片草稿，写全本张地点、时间、活动、情绪、续拍要沿用的细节、指定项与禁忌。未指定时沿用当前时段，指定场景只覆盖本张。平时沿用当天穿搭，换装时整套重新选择，原有配饰也可更换。按景别只写入镜细节，面部特写只关注脸部及画面内可见的部分。角色和参考图遵循 Gitee 原规则。仅用 self 角色拍新照时，即使 mode 是 edit 也可填 linggan。修改已有照片时省略 linggan。已固定或受参考约束的项目填 keep，留白项可填 auto 或类别，明确授权换装才选服装。插件从本地取最多六种拍法并交给一次文字优化，勿另调选景工具。修图、合照、批量与纯聊天不用灵感。</linggan_v6>"""
 
-OPTIONS = {
-    "level": ("1", "2", "3", "4"),
-    "space": ("room", "seat", "lounge", "outdoor", "open"),
-    "pose": ("keep", "auto", "stand", "sit", "lie", "kneel", "squat", "gesture"),
-    "frame": ("keep", "auto", "close", "half", "knee", "full"),
-    "emotion": (
-        "keep",
-        "auto",
-        "joy",
-        "shy",
-        "cool",
-        "playful",
-        "sleepy",
-        "flirty",
-        "angry",
-        "sad",
-        "confused",
-        "scared",
-        "disgust",
-        "surprise",
-    ),
-    "light": ("keep", "auto", "day", "night"),
-    "outfit": ("keep", "free", "daily", "party", "swim"),
-}
+
+def guide(routes):
+    targets = "、".join(f"{item.tool} 的 {item.field}" for item in routes.values())
+    gitee = ""
+    if "aiimg_generate" in routes:
+        gitee = "Gitee 仅 self 拍新照时即使 mode 为 edit 也可填写，人物和参考图仍按原规则传递。"
+    return (
+        "<linggan>只在已经决定拍一张 Bot 单人新照时，在同一次自拍工具调用中填写 linggan。"
+        f"按各工具原规则选择其中一个。照片草稿写入 {targets}。"
+        "草稿写全场景、时间、活动、取景、续拍要保留的细节、指定项与禁忌。"
+        "有日程时默认沿用当前时段及穿搭，用户指定只覆盖本张。没有日程按对话构思。"
+        "按人设和气氛选择等级及空间，已固定或受参考约束的项目填 keep，留白项可填 auto。"
+        "明确授权换装才选新服装，特写只写入镜部分。"
+        + gitee
+        + "已有照片修图、合照、多张、动图、视频与纯聊天不填写。不要为灵感额外调用工具。</linggan>"
+    )
+
+
 SCHEMA = {
     "type": "object",
-    "description": "单人新照构思和提示词优化。level 1日常/2甜蜜/3轻性感/4大胆。adult仅明确成年且着装填true。space按可用空间。拍法省略默认auto，服装省略默认keep。keep严格保留。auto可选材。outfit仅授权时选free或指定衣类。已写入prompt的细节勿再选。",
+    "description": "单人新照构思和提示词优化。level 1日常/2甜蜜/3轻性感/4大胆。adult仅明确成年且着装填true。space按可用空间。省略项可由本地提供候选，不表示允许换装。keep严格保留。auto可选材。outfit仅授权时选free或指定衣类。已写入prompt的细节勿再选。",
     "properties": {k: {"type": "string", "enum": list(v)} for k, v in OPTIONS.items()}
-    | {"adult": {"type": "boolean"}},
+    | {
+        "adult": {
+            "type": "boolean",
+            "description": "仅在角色明确成年且着装时填 true。明确未成年或未着装时填 false。",
+        },
+        "detail": {
+            "type": "object",
+            "description": "可选细分条件。仅填有明确要求的中文标签，如 scene 咖啡馆、hand 托腮。细节仍写入草稿。",
+            "properties": {
+                k: {"type": "string", "description": label}
+                for k, (label, _) in DIMENSIONS.items()
+            },
+            "additionalProperties": False,
+        },
+    },
     "required": ["level", "space"],
     "additionalProperties": False,
 }
 
 
-def extend(tools):
-    """Copy the list and schema, retaining the original plugin binding and permission metadata."""
-    for i, tool in enumerate(getattr(tools, "tools", []) or []):
-        if tool.name != "aiimg_generate" or not getattr(tool, "active", True):
-            continue
-        params = getattr(tool, "parameters", None) or {}
-        props = params.get("properties") or {}
-        if (
-            FIELD in props
-            or "prompt" not in props
-            or not (
-                callable(getattr(tool, "handler", None))
-                or callable(getattr(tool, "call", None))
-            )
-        ):
-            return None
-        edited = copy(tool)
-        edited.parameters = deepcopy(params)
-        edited.parameters["properties"][FIELD] = deepcopy(SCHEMA)
-        # A request may outlive plugin unload. Never leak an extension argument
-        # to the original strict handler even if the pre-tool hook is skipped.
-        direct = callable(getattr(tool, "handler", None))
-        handler = tool.handler if direct else tool.call
+def _extended(tool, *, automatic=False):
+    """Bind each wrapper separately so multiple tools never share a handler."""
+    edited = copy(tool)
+    edited.parameters = deepcopy(tool.parameters)
+    edited.parameters["properties"][FIELD] = deepcopy(SCHEMA)
+    if automatic:
+        # A provider that validates nested arguments must also accept partial
+        # input. The top-level tool's native required fields are unchanged.
+        edited.parameters["properties"][FIELD].pop("required", None)
+    direct = callable(getattr(tool, "handler", None))
+    handler = tool.handler if direct else tool.call
 
+    # Also clean up when a request outlives a plugin reload or skips the hook.
+    @wraps(handler)
+    def forward(*args, **kwargs):
+        kwargs.pop(FIELD, None)
+        return handler(*args, **kwargs)
+
+    if direct:
+        edited.handler = forward
+    else:
+        # Keep handler=None so AstrBot still performs its permission check.
         @wraps(handler)
-        def forward(*args, **kwargs):
-            kwargs.pop(FIELD, None)
-            return handler(*args, **kwargs)
+        async def via_guard(*args, **kwargs):
+            return await forward(*args, **kwargs)
 
-        if direct:
-            edited.handler = forward
-        else:
-            # Keep handler=None. AstrBot must still run its own permission check.
-            @wraps(handler)
-            async def via_guard(*args, **kwargs):
-                return await forward(*args, **kwargs)
+        edited.call = via_guard
+    return edited
 
-            edited.call = via_guard
-        patched = copy(tools)
-        patched.tools = list(tools.tools)
-        patched.tools[i] = edited
-        return patched
-    return None
+
+def extend(tools, *, automatic=False):
+    original = getattr(tools, "tools", None) or []
+    blocked = duplicates(original)
+    routes = {}
+    items = list(original)
+    for index, tool in enumerate(original):
+        if tool.name in blocked:
+            continue
+        adapter = identify(tool)
+        if not adapter or FIELD in tool.parameters["properties"]:
+            continue
+        if not (
+            callable(getattr(tool, "handler", None))
+            or callable(getattr(tool, "call", None))
+        ):
+            continue
+        items[index] = _extended(tool, automatic=automatic)
+        routes[tool.name] = adapter
+    if not routes:
+        return None, routes, blocked
+    patched = copy(tools)
+    patched.tools = items
+    return patched, routes, blocked
 
 
 def parse(raw):
-    if isinstance(raw, str) and len(raw) < 1200:
-        try:
-            raw = json.loads(raw)
-        except (ValueError, RecursionError):
-            return None
-    if not isinstance(raw, dict):
+    """Keep the optional-mode API for older integrations."""
+    known, _, _ = decode_options(raw)
+    if not {"level", "space"} <= set(known):
         return None
-    result = {}
-    for name, valid in OPTIONS.items():
-        value = raw.get(name)
-        if name == "level" and type(value) is int:
-            value = str(value)
-        if isinstance(value, str) and value.strip().lower() in valid:
-            result[name] = value.strip().lower()
-        elif name in ("level", "space"):
-            return None
-        else:
-            result[name] = "auto" if name not in raw and name != "outfit" else "keep"
-    result["level"] = min(int(result["level"]), 4 if raw.get("adult") is True else 2)
-    if result["emotion"] == "flirty" and result["level"] < 2:
-        result["emotion"] = "keep"
-    return result
+    return prepare(raw, {"max_level": 4}).filters
+
+
+def fallback(raw):
+    """Expose repaired filters, keeping valid fields even in a partial brief."""
+    return prepare(raw, {"max_level": 4, "force_selfie": True}).filters
 
 
 def protected_media(parts):
@@ -135,7 +144,24 @@ def can_enrich(args, *, has_image=False):
     if not isinstance(args.get("prompt"), str) or not args["prompt"].strip():
         return False
     mode = str(args.get("mode", "auto")).lower()
+    for key in (
+        "character_ids",
+        "character_outfits",
+        "reference_image_ids",
+        "reference_roles",
+        "reference_character_ids",
+    ):
+        value = args.get(key)
+        if value is not None and (
+            not isinstance(value, list) or any(not isinstance(i, str) for i in value)
+        ):
+            return False
     ids = args.get("character_ids") or []
+    if (
+        args.get("reference_character_ids")
+        or len(args.get("character_outfits") or []) > 1
+    ):
+        return False
     if ids and ids != ["self"]:
         return False
     if mode not in ("selfie_ref", "ref", "selfie", "auto", "edit"):
@@ -143,14 +169,16 @@ def can_enrich(args, *, has_image=False):
     if not ids and mode in ("auto", "edit"):
         return False
     roles = args.get("reference_roles") or []
-    if not isinstance(roles, list) or any(
+    refs = args.get("reference_image_ids") or []
+    if refs and roles and len(refs) != len(roles):
+        return False
+    if any(
         r not in ("clothing", "outfit", "style", "pose", "object", "background")
         for r in roles
     ):
         return False
     if mode == "edit":
         # Gitee also uses edit to generate a new portrait from self alone.
-        # The caller has already validated a new-photo linggan brief.
         if not roles:
             return not (
                 has_image

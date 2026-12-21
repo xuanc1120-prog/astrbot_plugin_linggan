@@ -1,9 +1,9 @@
 """Offline features, independent of the original multilingual source strings."""
 
-from pathlib import Path
 import hashlib
 import json
 import re
+from pathlib import Path
 
 # Each numeric weight counts that many bits in the corresponding feature group.
 WEIGHTS = {
@@ -595,6 +595,9 @@ class Indexed(dict):
     def __init__(self, data):
         super().__init__(data)
         self.features = Features(data)
+        from .semantic import attach
+
+        attach(self)
 
 
 def library(data):

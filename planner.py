@@ -1,12 +1,23 @@
 """Pure, local suggestions. The chat model remains free to adapt the details."""
 
-from .accessories import compatible
-from .features import library
-from .selection import diverse, camera, accent
 import random
 import re
-from dataclasses import dataclass
 from collections import Counter, deque
+from functools import lru_cache
+
+from .accessories import compatible
+from .camera import (
+    camera_menu,
+    can_shoot,
+    choose_camera,
+    facing_options,
+    location_type,
+    locations,
+)
+from .features import library
+from .preferences import Request, prepare
+from .selection import accent, diverse
+from .taxonomy import VALUES
 
 STYLE_TAGS = {
     "学院": "衬衫 衬衣 百褶 乐福 马甲",
@@ -60,7 +71,19 @@ class Rotation:
         self.last_details = [
             {
                 k: s.get(k, "")
-                for k in ("view", "frame", "composition", "face_id", "light_id")
+                for k in (
+                    "view",
+                    "frame",
+                    "composition",
+                    "face_id",
+                    "light_id",
+                    "method",
+                    "layout",
+                    "place",
+                    "facing",
+                    "level",
+                    "atmosphere",
+                )
             }
             for s in shots
         ]
@@ -149,6 +172,10 @@ def choose_outfits(
     for code, category, desc in data["clothes"]:
         if category_only and category != category_only:
             continue
+        if clothing_level(data, code) > (
+            4 if mature and lingerie else 3 if mature else 1
+        ):
+            continue
         if category == "内衣" and not lingerie:
             continue
         if category in {"内衣", "性感"}:
@@ -199,23 +226,6 @@ def choose_outfits(
     return chosen
 
 
-# The model supplies the brief. Labels are only used for local ranking.
-@dataclass(frozen=True)
-class Brief:
-    level: int
-    space: str
-    pose: str
-    frame: str
-    emotion: str
-
-
-SPACES = {
-    "outdoor": "站蹲手势",
-    "seat": "坐手势",
-    "lounge": "坐卧跪手势",
-    "room": "站坐蹲手势",
-    "open": "站坐卧跪蹲手势",
-}
 POSES = {
     "stand": "站",
     "sit": "坐",
@@ -224,7 +234,6 @@ POSES = {
     "squat": "蹲",
     "gesture": "手势",
 }
-SHOTS = {"close": "近景", "half": "半身", "knee": "膝上中景", "full": "全身带环境"}
 EMOTIONS = {
     "joy": "开心 大笑",
     "shy": "害羞",
@@ -261,252 +270,428 @@ def allowed_light(name, hour):
     return start <= hour < end if start < end else (hour >= start or hour < end)
 
 
-# Catalog families describe lighting, not user intent. Special settings need
-# an unconstrained location, or the matching outdoor / indoor context.
-PORTABLE = {"主光位", "组合布光", "影调"}
-OUTSIDE = {"日出日落", "白天", "夜间", "户外空间", "城市夜光"}
-INSIDE = {"窗光", "室内灯"}
+def _request(opt):
+    if isinstance(opt, Request):
+        return opt
+    return prepare(opt, {"max_level": 4}, preview=True)
 
 
-def light_candidates(data, space, hour):
-    src = data["source"]["lights"]
-    for name, key in data["lights"]:
-        if not allowed_light(name, hour):
-            continue
-        family = src[key].get("line")
-        if space == "open":
-            yield name, key
-        elif name in {"剪影", "舞台追光", "彩色舞厅点光"}:
-            continue
-        elif family in PORTABLE:
-            yield name, key
-        elif space == "outdoor":
-            if family in OUTSIDE or name in {
-                "篝火",
-                "树叶投影",
-                "雾中逆光",
-            }:
-                yield name, key
-        elif family in INSIDE or name in {
-            "月光",
-            "烛光",
-            "窗格投影",
-            "丁达尔光束",
-            "青橙双色",
-            "紫蓝渐变",
-        }:
-            if name != "办公室荧光灯" or space != "lounge":
-                yield name, key
-
-
-def model_brief(opt):
-    return Brief(
-        opt["level"],
-        opt["space"],
-        POSES.get(opt["pose"], ""),
-        SHOTS.get(opt["frame"], ""),
-        EMOTIONS.get(opt["emotion"], ""),
+def _prefer_one(items, rule, batch, field):
+    return max(
+        items,
+        key=lambda x: (
+            5 * (x == rule.exact)
+            + 4 * (x in rule.require)
+            + rule.bonus((x,))
+            + random.random()
+            - 0.65 * sum(row.get(field) == x for row in batch)
+        ),
+        default="",
     )
+
+
+def _faces(data, req, level, mood, gaze):
+    if req.filters["emotion"] == "keep":
+        return [("", "")], {}
+    gaze_rule = req.rule("gaze")
+    atmosphere = req.rule("atmosphere")
+    allowed = {
+        cat
+        for key in req.choices["emotion"]
+        if key != "flirty" or level >= 2
+        for cat in EMOTIONS[key].split()
+    }
+    if re.search("慵懒|困|刚醒", mood):
+        common = ("疲惫", "害羞", "开心")
+    elif re.search("冷艳|高级|酷|神秘", mood):
+        common = ("严肃", "得意")
+    elif level >= 3:
+        common = ("撩人", "害羞", "得意")
+    else:
+        common = ("开心", "大笑", "害羞", "得意", "搞怪")
+    rows, weights = [], {}
+    for cat, label, key in data["faces"]:
+        if cat not in allowed or (level < 2 and cat == "撩人"):
+            continue
+        tags = data.semantic["expressions"][key]
+        look = tags.get("gaze", ())
+        # Source gaze is part of the pose, not a free camera direction.
+        if gaze and look and not set(gaze).intersection(look):
+            continue
+        if not gaze_rule.allows((*gaze, *look)) or atmosphere.exclude.intersection(
+            tags.get("atmosphere", ())
+        ):
+            continue
+        rows.append((label, key))
+        weights[key] = gaze_rule.bonus(look) + atmosphere.bonus(
+            tags.get("atmosphere", ())
+        )
+        if req.filters["emotion"] == "auto" and len(allowed) > 4:
+            weights[key] += 1.5 * (cat in common)
+    return rows, weights
+
+
+def _lights(data, req, hour, place):
+    if req.filters["light"] == "keep":
+        return [("", "")], {}
+    lighting = req.rule("lighting")
+    atmosphere = req.rule("atmosphere")
+    choices = req.choices["light"]
+    rows, weights = [], {}
+    for name, key in data["lights"]:
+        tags = data.semantic["lights"][key]
+        if not lighting.allows(
+            tags.get("lighting", ())
+        ) or atmosphere.exclude.intersection(tags.get("atmosphere", ())):
+            continue
+        fit = tags.get("fit", ("通用",))
+        if place != "通用" and place not in fit and "通用" not in fit:
+            continue
+        period = tags.get("period", ())
+
+        def fits(value, name=name, period=period):
+            if value == "auto":
+                return allowed_light(name, hour) and (
+                    not period
+                    or "通用" in period
+                    or ("白天" if 5 <= hour < 19 else "夜晚") in period
+                )
+            if period:
+                return (
+                    "通用" in period or ("白天" if value == "day" else "夜晚") in period
+                )
+            return allowed_light(name, 13 if value == "day" else 21)
+
+        if not any(map(fits, choices)):
+            continue
+        rows.append((name, key))
+        weights[key] = lighting.bonus(tags.get("lighting", ())) + atmosphere.bonus(
+            tags.get("atmosphere", ())
+        )
+        if "通用" not in fit:
+            weights[key] += 0.45
+    return rows, weights
+
+
+def _tones(data, kind, rows):
+    return {
+        tone
+        for _, key in rows[0]
+        for tone in data.semantic[kind].get(key, {}).get("atmosphere", ())
+    }
 
 
 def plans(data, opt, mood, history, hour, count=6, *, shown=None):
-    """Select varied poses with shot sizes that keep the relevant limbs in frame."""
-    ages = shown.recency(0) if shown is not None else {}
-    recent_ids = {h.get("id") for h in history if h.get("id")}
-    recent_labels = {h.get("pose") for h in history if h.get("pose")}
+    """Filter each physical component before MMR. Never relax a hard constraint."""
+    req = _request(opt)
+    if req.blocked:
+        return []
+    shown = shown or Rotation()
     lib = library(data)
-    details = shown.last_details if shown else []
-    visual_history = history[-6:] + details
-    prev_ids = shown.batches[-1][0] if shown and shown.batches else ()
-    recent_ids_ordered = [h["id"] for h in history[-5:] if h.get("id")]
-    brief = model_brief(opt)
-    bold = brief.level >= 3
-    mature_ids = set(data["mature"])
-    intimate = brief.level >= 2
-    sofa = brief.space == "lounge"
-    groups = SPACES[brief.space]
-    if brief.pose:
-        groups = brief.pose if brief.pose in groups else ""
-    if brief.frame == "近景":
-        groups = "手势" if "手势" in groups else ""
-    if opt["pose"] == "keep":
-        groups = ""
-    if brief.emotion:
-        emotions = brief.emotion
-    elif intimate:
-        emotions = "撩人 害羞 得意"
-    elif re.search("慵懒|困|刚醒", mood):
-        emotions = "疲惫 害羞 开心"
-    elif re.search("冷艳|高级|酷|神秘", mood):
-        emotions = "严肃 得意"
-    else:
-        emotions = "开心 大笑 害羞 得意"
-    faces = [
-        (label, key)
-        for cat, label, key in data["faces"]
-        if cat in emotions
-        and (
-            brief.emotion
-            or label not in ("尴尬", "局促", "无聊", "精疲力尽", "笑哭", "严厉")
-        )
-    ]
-    local_hour = {"day": 13, "night": 21}.get(opt["light"], hour)
-    options = (
-        list(light_candidates(data, brief.space, local_hour))
-        if opt["light"] != "keep"
-        else []
-    )
-    # Keep some ambient choices in the brief even with a large studio catalog.
-    ambient = [
-        (name, key)
-        for name, key in options
-        if data["source"]["lights"][key].get("line") not in PORTABLE | {"色彩"}
-    ]
-    ranked = []
-    full_only = set()
-    for key, group, label in data["poses"]:
-        if key in mature_ids and (
-            not bold or (brief.level == 3 and key not in data["soft"])
-        ):
-            continue
-        traits = lib.tags["poses"][key]
-        group = traits["base"][0]
-        if group not in groups or ("床上" in label and not sofa):
-            continue
-        if brief.frame == "近景" and traits["framing"] != ["近景可用"]:
-            continue
-        if brief.frame in ("半身", "膝上中景") and traits["framing"] == ["全身"]:
-            continue
-        if opt["frame"] == "auto" and traits["framing"] == ["全身"]:
-            full_only.add(key)
-        action = match_tag(label, ACTION_PATTERNS)
-        if key in recent_ids or label in recent_labels:
-            ages[key] = 6
-        score = random.random() * 2.2
-        if bold and key in mature_ids:
-            score += 6
-            if brief.level == 4 and key not in data["soft"]:
-                score += 0.9
-        if key in recent_ids:
-            score -= max(
-                0,
-                6
-                - next(
-                    i for i, h in enumerate(reversed(history)) if h.get("id", "") == key
-                ),
-            )
+    visual = history[-6:] + shown.last_details
+    ages = shown.recency(0)
+    recent_ids = {s["id"] for s in history if s.get("id")}
+    repeats = {s["pose"] for s in history if s.get("pose")}
+    previous = sorted(shown.batches[-1][0]) if shown.batches else []
+    levels = tuple(map(int, req.choices["level"]))
+    mature = set(data["mature"])
+    keep = req.filters["pose"] == "keep"
+    groups = {POSES[k] for k in req.choices["pose"] if k in POSES}
+    atmosphere = req.rule("atmosphere")
+    hand = req.rule("hand")
+    posture = req.rule("posture")
+    facing = req.rule("facing")
+    scene = req.rule("scene")
+    ranked, full_only, choices = [], set(), {}
 
-        if intimate and re.search(
-            "侧坐|撩发|回眸|侧卧|抚发|后仰|扭身|耳后|抵唇|肩|枕臂", label
-        ):
-            score += 0.65
-        if re.search("活力|俏皮|运动", mood) and re.search("踮脚|举|指|比心|伸", label):
-            score += 1.2
-        ranked.append((score, key, group, action, label))
-    chosen = diverse(
-        ranked,
-        lib.masks["poses"],
-        count,
-        ages,
-        prev_ids,
-        recent_ids_ordered,
-        full_only=full_only,
-    )
-    if not chosen:
-        chosen = [(0, "", "", "", "")] * count
-    selected = []
-    for _, key, group, action, label in chosen:
+    @lru_cache(None)
+    def expressions(level, gaze):
+        items = _faces(data, req, level, mood, gaze)
+        return items, _tones(data, "expressions", items)
+
+    @lru_cache(None)
+    def lights(where):
+        items = _lights(data, req, hour, where)
+        return items, _tones(data, "lights", items)
+
+    @lru_cache(None)
+    def settings(group, support):
+        return tuple(locations(req, group, {"support": support}))
+
+    @lru_cache(None)
+    def tones(source, level, gaze, where):
+        possible = set(source) | expressions(level, gaze)[1] | lights(where)[1]
+        if level < 3:
+            possible.discard("性感")
+        return tuple(
+            x for x in VALUES["atmosphere"] if x in possible and atmosphere.allows((x,))
+        )
+
+    rows = [("", "", "")] if keep else data["poses"]
+    for key, _, label in rows:
         traits = lib.tags["poses"].get(key, {})
-        view, frame, composition = camera(
-            data,
-            key,
-            traits,
-            "keep" if opt["frame"] == "keep" else brief.frame,
-            visual_history,
-            selected,
-        )
-
-        def pick(items, kind, field):
-            return accent(
-                items,
-                lib.masks[kind],
-                [h.get(field) for h in visual_history],
-                [h.get(field) for h in selected],
-            )
-
-        face, face_id = (
-            pick(faces, "expressions", "face_id")
-            if opt["emotion"] != "keep"
-            else ("", "")
-        )
-        light, light_id = (
-            pick(
-                ambient if len(selected) < min(2, len(ambient)) else options,
-                "lights",
-                "light_id",
-            )
-            if opt["light"] != "keep"
-            else ("", "")
-        )
-        signature = (label, view, frame, composition, face, light)
-        if not any(signature) or any(
-            tuple(
-                s[k] for k in ("pose", "view", "frame", "composition", "face", "light")
-            )
-            == signature
-            for s in selected
+        group = traits.get("base", [""])[0]
+        if not keep and group not in groups:
+            continue
+        minimum = 1 if key not in mature else 3 if key in data["soft"] else 4
+        if minimum > max(levels):
+            continue
+        tags = data.semantic["poses"].get(key, {})
+        shape = tags.get("posture", ())
+        hands = tags.get("hand", ())
+        tone = tuple(tags.get("atmosphere", ()))
+        gaze = tuple(tags.get("gaze", ()))
+        # Some movement descriptions themselves demand an eye direction or
+        # a wink. Keeping the face must also keep these out of a new draft.
+        if req.filters["emotion"] == "keep" and gaze:
+            continue
+        if (
+            not posture.allows(shape)
+            or not hand.allows(hands)
+            or atmosphere.exclude.intersection(tone)
         ):
             continue
+        directions = facing_options(req, tags)
+        if not directions or req.rule("gaze").exclude.intersection(gaze):
+            continue
+        menu = camera_menu(req, data, key, traits, tags)
+        if not menu:
+            continue
+        sites = [
+            (s, n, location_type(s, n))
+            for s, n in settings(group, tuple(tags.get("support", ())))
+            if can_shoot(menu, s, n)
+        ]
+        feasible = {}
+        for level in levels:
+            if level < minimum or not expressions(level, gaze)[0][0]:
+                continue
+            viable = [
+                (s, n, wh)
+                for s, n, wh in sites
+                if lights(wh)[0][0]
+                and (not atmosphere.mandatory or tones(tone, level, gaze, wh))
+            ]
+            if viable:
+                feasible[level] = viable
+        if not feasible:
+            continue
+        choices[key] = (feasible, directions, menu, gaze, tone)
+        if traits.get("framing") == ["全身"] and len(req.choices["frame"]) > 1:
+            full_only.add(key)
+        if key in recent_ids or label in repeats:
+            ages[key] = 6
+        score = random.random() * 2.2 + hand.bonus(hands) + posture.bonus(shape)
+        score += facing.bonus(directions) + atmosphere.bonus(tone)
+        score += max((scene.bonus((n,)) for _, n, _ in sites), default=0)
+        if min(levels) >= 3 and key in mature:
+            score += 6 + 0.9 * (minimum == 4)
+        if re.search("活力|俏皮|运动", mood) and set(tone).intersection(
+            ("活泼", "俏皮")
+        ):
+            score += 1.0
+        ranked.append((score, key, group, match_tag(label, ACTION_PATTERNS), label))
+    if keep:
+        chosen = ranked * count
+    else:
+        chosen = diverse(
+            ranked,
+            lib.masks["poses"],
+            count,
+            ages,
+            previous,
+            [h["id"] for h in history[-5:] if h.get("id")],
+            full_only=full_only,
+        )
+    selected = []
+    signatures = set()
+    for _, key, group, action, label in chosen:
+        feasible, directions, menu, gaze, pose_tones = choices[key]
+        level = min(
+            feasible,
+            key=lambda value: (
+                sum(s["level"] == value for s in selected) + random.random()
+            ),
+        )
+
+        def site_score(item):
+            space, name, _where = item
+            value = random.random() + scene.bonus((name,))
+            if name:
+                value -= 1.1 * sum(s["place"] == name for s in selected)
+                value -= 0.16 * sum(s.get("place") == name for s in visual)
+            else:
+                value -= 0.25
+            return value - 0.65 * sum(s["scene"] == space for s in selected)
+
+        space, place, where = max(feasible[level], key=site_score)
+        direction = _prefer_one(directions, facing, selected, "facing")
+        framing = choose_camera(req, menu, space, place, visual, selected)
+        faces = expressions(level, gaze)[0]
+        light_options = lights(where)[0]
+        # Bind any required scene mood to at least one selected source record.
+        target = (
+            _prefer_one(
+                tones(pose_tones, level, gaze, where),
+                atmosphere,
+                selected,
+                "atmosphere",
+            )
+            if atmosphere.mandatory or atmosphere.prefer
+            else ""
+        )
+
+        def pick(items, kind, field, match=False, target=target):
+            pool, weights = items
+            if match:
+                pool = [
+                    (t, k)
+                    for t, k in pool
+                    if target in data.semantic[kind].get(k, {}).get("atmosphere", ())
+                ]
+            return accent(
+                pool,
+                lib.masks[kind],
+                [h.get(field) for h in visual],
+                [h.get(field) for h in selected],
+                weights,
+            )
+
+        need = bool(target and target not in pose_tones)
+        by_face = need and target in expressions(level, gaze)[1]
+        face, face_id = pick(faces, "expressions", "face_id", by_face)
+        light, light_id = pick(
+            light_options, "lights", "light_id", need and not by_face
+        )
+        face_tags = data.semantic["expressions"].get(face_id, {})
+        light_tags = data.semantic["lights"].get(light_id, {})
+        look = _prefer_one(
+            tuple(dict.fromkeys((*gaze, *face_tags.get("gaze", ())))),
+            req.rule("gaze"),
+            selected,
+            "gaze",
+        )
+        if not target:
+            matches = Counter(
+                [
+                    *pose_tones,
+                    *face_tags.get("atmosphere", ()),
+                    *light_tags.get("atmosphere", ()),
+                ]
+            )
+            target = max(
+                (
+                    x
+                    for x in matches
+                    if (x != "性感" or level >= 3) and atmosphere.allows((x,))
+                ),
+                key=lambda x: matches[x] + random.random(),
+                default="",
+            )
+        signature = (label, *framing.values(), face, light)
+        if not any(signature) or signature in signatures:
+            continue
+        signatures.add(signature)
         selected.append(
             dict(
                 id=key,
-                scene=brief.space,
-                outfit_id="",
-                level=brief.level,
-                mature=key in mature_ids,
                 group=group,
                 pose=label,
                 action=action,
-                view=view,
-                frame=frame,
-                composition=composition,
+                scene=space,
+                place=place,
+                level=level,
+                outfit_id="",
+                mature=key in mature,
+                facing=direction,
+                gaze=look,
+                atmosphere=target,
                 face=face,
                 face_id=face_id,
                 light_id=light_id,
                 light=light,
+                **framing,
             )
         )
+    if not selected and not all(
+        req.filters[field] == "keep" for field in ("pose", "frame", "emotion", "light")
+    ):
+        req.note("没有同时符合空间、动作、镜头、表情和光线条件的拍法，未放宽限制")
     return selected
 
 
 def describe(plan):
-    return (
-        " · ".join(
-            plan[k]
-            for k in ("pose", "view", "frame", "composition", "face", "light")
-            if plan.get(k)
+    parts = [
+        plan[k]
+        for k in (
+            "place",
+            "pose",
+            "facing",
+            "method",
+            "view",
+            "frame",
+            "composition",
+            "face",
+            "gaze",
+            "light",
+            "atmosphere",
         )
-        or "自主构思"
-    )
+        if plan.get(k)
+    ]
+    return " · ".join(parts) or "自主构思"
 
 
-def outfits(data, opt, month, wardrobe, recent, style, *, shown=None):
-    kind = opt["outfit"]
-    if kind == "keep":
+def clothing_level(data, code):
+    row = data["source"]["costumes"][code]
+    if row["cat"] == "内衣" or "文胸" in row["zh"] or "胸罩" in row["zh"]:
+        return 4
+    return 3 if row.get("a") or row["cat"] == "性感" else 1
+
+
+def outfits(data, opt, month, wardrobe, recent, style, *, shown=None, shots=()):
+    req = _request(opt)
+    if req.blocked or req.filters["outfit"] == "keep":
         return []
-    special = {"party": "派对礼服", "swim": "泳装"}.get(kind)
-    # Explicit category wins over the scheduled style for this photograph.
-    use_adult = kind == "free" and opt["level"] >= 3
-    style = special or " ".join(k for k in STYLE_TAGS if k in style)
-    return choose_outfits(
-        data,
-        style,
-        month,
-        wardrobe,
-        4,
-        mature=use_adult,
-        lingerie=opt["level"] == 4,
-        recent=[s["outfit_id"] for s in recent if s.get("outfit_id")],
-        category_only=special,
-        shown=shown if shown is not None else Rotation(),
-    )
+    categories = set(req.choices["outfit"])
+    season = "冬春夏秋"[month % 12 // 3] + "季"
+    style_hints = {k for k in VALUES["style"] if k in style}
+    recent_ids = [s["outfit_id"] for s in recent if s.get("outfit_id")]
+    used = Counter(k for s in wardrobe for k in GARMENTS if k in s)
+    scenes = {s["place"] for s in shots if s.get("place")}
+    tones = {s["atmosphere"] for s in shots if s.get("atmosphere")}
+    max_level = max(map(int, req.choices["level"]))
+    look = req.rule("style")
+    shape = req.rule("structure")
+    ranked = []
+    for code, category, desc in data["clothes"]:
+        level = clothing_level(data, code)
+        if level > max_level:
+            continue
+        if category == "泳装":
+            allowed = "swim" in categories
+        elif category == "派对礼服":
+            allowed = "party" in categories
+        elif level > 1:
+            allowed = "free" in categories and not req.offer_only
+        else:
+            allowed = bool(categories & {"free", "daily"})
+        if not allowed:
+            continue
+        tags = data.semantic["costumes"][code]
+        styles = tags.get("style", ())
+        structure = tags.get("structure", ())
+        if not look.allows(styles) or not shape.allows(structure):
+            continue
+        score = random.random() * 2.3 + 1.3 * (category == season)
+        score += look.bonus(styles) + shape.bonus(structure)
+        score += 0.9 * bool(style_hints.intersection(styles))
+        score += 0.5 * bool(scenes.intersection(tags.get("scene", ())))
+        score += 0.4 * bool(tones.intersection(tags.get("atmosphere", ())))
+        if level > 1 and min(map(int, req.choices["level"])) >= 3:
+            score += 3
+        score -= min(2, sum(n for t, n in used.items() if t in desc) * 0.25)
+        ranked.append((score, code, desc, ()))
+    choices = photo_outfits(data, ranked, shown or Rotation(), recent_ids, 4)
+    if not choices:
+        req.note("没有符合穿搭范围和结构的可用衣物，保留原穿搭")
+    return choices

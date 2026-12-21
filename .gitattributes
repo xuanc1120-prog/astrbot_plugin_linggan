@@ -1,0 +1,7 @@
+# Keep the published payload byte-identical on Windows and Linux.
+/catalog/linggan-*.json -text
+/catalog/manifest.json text eol=lf
+# The plugin already contains offline data. These files are for maintainers.
+/catalog export-ignore
+/tools export-ignore
+/tests export-ignore
