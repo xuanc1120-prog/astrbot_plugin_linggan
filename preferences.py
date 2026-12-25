@@ -5,6 +5,23 @@ from dataclasses import dataclass, field
 
 from .taxonomy import DIMENSIONS, PARENT, VALUES
 
+STRENGTHS = {
+    "light": ("轻度润色", "150～250", "沿用原叙述和拍法，补足一处影响画面成立的细节。"),
+    "deep": ("深度优化", "280～420", "重排画面重心，串联动作落点、机位与光线的作用。"),
+    "creative": (
+        "创意重构",
+        "400～600",
+        "从不同于近期照片的瞬间重新构思，优先尝试新的镜头位置、姿态轮廓和用光关系。",
+    ),
+}
+DEFAULT_STRENGTH = "creative"
+
+
+def strength(config):
+    value = config.get("creative_strength")
+    return value if isinstance(value, str) and value in STRENGTHS else DEFAULT_STRENGTH
+
+
 OPTIONS = {
     "level": ("1", "2", "3", "4"),
     "space": ("room", "seat", "lounge", "outdoor", "open"),
@@ -77,8 +94,7 @@ def unique(pairs):
     return obj
 
 
-def decode_options(raw):
-    """The second result is None only for an omitted confirmation."""
+def _block(raw):
     if raw is None:
         # An entirely omitted linggan block is normal in automatic mode.
         raw = {}
@@ -86,7 +102,13 @@ def decode_options(raw):
         try:
             raw = json.loads(raw, object_pairs_hook=unique)
         except (ValueError, RecursionError):
-            return {}, False, {}
+            return False
+    return raw if isinstance(raw, dict) else False
+
+
+def decode_options(raw):
+    """The second result is None only for an omitted confirmation."""
+    raw = _block(raw)
     if not isinstance(raw, dict):
         return {}, False, {}
     known = {}
@@ -133,6 +155,15 @@ class Rule:
 EMPTY = Rule()
 
 
+def _excerpt(value, size):
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= size
+        and bool(value.strip())
+        and not any(mark in value for mark in ("\x00", "{{", "}}", "[[LG"))
+    )
+
+
 @dataclass
 class Request:
     filters: dict
@@ -144,6 +175,34 @@ class Request:
     notes: list = field(default_factory=list)
     scene_locked: bool = False
     adult_confirmed: bool = False
+    preserve: tuple = ()
+    edit_span: str = ""
+    invalid_constraints: bool = False
+
+    def read_constraints(self, block):
+        """Optional verbatim excerpts only. An invalid lock must never become auto."""
+        if not isinstance(block, dict):
+            return
+        fixed = block.get("preserve", [])
+        span = block.get("edit_span", "")
+        if (
+            not isinstance(fixed, list)
+            or len(fixed) > 6
+            or not all(_excerpt(x, 100) for x in fixed)
+            or ("edit_span" in block and not _excerpt(span, 160))
+        ):
+            self.invalid_constraints = True
+            self.note("保留片段或局部范围无效，保留原稿")
+            return
+        self.preserve = tuple(dict.fromkeys(fixed))
+        self.edit_span = span
+        if self.source.startswith("自动随机") and (fixed or span):
+            self.source = self.source.replace("自动随机", "按项补齐", 1)
+
+    def accepts_draft(self, draft):
+        if self.invalid_constraints or any(s not in draft for s in self.preserve):
+            return False
+        return not self.edit_span or draft.count(self.edit_span) == 1
 
     def rule(self, key):
         return self.rules.get(key, EMPTY)
@@ -171,8 +230,12 @@ class Request:
         self.filters["space"] = "open"
 
     @property
+    def close_only(self):
+        return self.choices["frame"] == ("close",)
+
+    @property
     def blocked(self):
-        return not all(self.choices.values())
+        return self.invalid_constraints or not all(self.choices.values())
 
     def packet(self):
         """Only short, resolved conditions; never include the full taxonomy."""
@@ -187,6 +250,14 @@ class Request:
             ),
             "suggest_only": self.offer_only,
             "filled_locally": list(self.missing),
+            "source": self.source.split(" · ", 1)[0],
+            "open_dimensions": [
+                k
+                for k in ("pose", "frame", "emotion", "light")
+                if self.filters[k] != "keep"
+            ],
+            **({"preserve": list(self.preserve)} if self.preserve else {}),
+            **({"edit_span": self.edit_span} if self.edit_span else {}),
             **({"keep_background": True} if self.scene_locked else {}),
             **({"detail": details} if details else {}),
         }
@@ -245,7 +316,8 @@ def admin_confirmation(config):
 
 
 def prepare(raw, config, *, preview=False):
-    given, adult, detail = decode_options(raw)
+    block = _block(raw)
+    given, adult, detail = decode_options(block)
     auto = config.get("force_selfie") is True or preview
     if not auto and not {"level", "space"} <= given.keys():
         return None
@@ -332,5 +404,16 @@ def prepare(raw, config, *, preview=False):
         notes,
         adult_confirmed=confirmed,
     )
+    req.read_constraints(block)
+    if req.edit_span or (
+        req.offer_only
+        and (
+            req.close_only
+            or all(filters[k] == "keep" for k in ("pose", "frame", "emotion", "light"))
+        )
+    ):
+        filters["outfit"] = "keep"
+    if req.close_only:
+        req.note("特写只写入镜部分，跳过全身穿搭模板")
     req.lock(filters)
     return req

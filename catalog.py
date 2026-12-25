@@ -16,36 +16,26 @@ ANGLES = {
 
 
 def selected_text(data, shots, clothes):
-    """Expand only sampled IDs, including the matching angle when available."""
+    """Send sampled material once. Keep the detailed lighting description."""
     src = data["source"]
 
-    def expand(item, view=""):
-        out = {
-            k: item[k]
-            for k in (
-                "zh",
-                "en",
-                "ja",
-                "kw",
-                "setting",
-                "ti",
-                "line",
-                "lineEn",
-                "int",
-                "intEn",
-            )
-            if k in item
-        }
-        angle = next(
-            (a for a in item.get("angles", []) if a.get("en") == ANGLES.get(view)), None
-        )
-        if view and angle:
-            out["angle"] = angle
+    def expand(item, *, light=False):
+        # view already carries the angle. Repeating it for each of the pose,
+        # expression and light can also introduce inconsistent translations.
+        out = {"zh": item["zh"]}
+        for key in ("ti", "line", "int"):
+            if item.get(key) and item[key] not in out.values():
+                out[key] = item[key]
+        if light:
+            # In the shipped data zh is a title. Only en gives direction,
+            # contrast and colour temperature. Custom rows may use setting.
+            key = "en" if item.get("en") else "setting"
+            if item.get(key) and item[key] not in out.values():
+                out[key] = item[key]
         return out
 
     full = []
     for shot in shots:
-        view = shot["view"]
         row = {
             k: shot[k]
             for k in (
@@ -65,15 +55,24 @@ def selected_text(data, shots, clothes):
         }
         key = shot["id"]
         if key:
-            row["pose"] = expand(src["poses"].get(key) or src["depths"][key], view)
+            row["pose"] = expand(src["poses"].get(key) or src["depths"][key])
+            # Keep a transferable action grounded even when a randomly chosen
+            # location is unsuitable. Do not infer a missing support or hand.
+            traits = data.semantic["poses"].get(key, {})
+            for name in ("support", "hands_used"):
+                if traits.get(name):
+                    row[name] = traits[name]
             if key in src["depths"]:
-                depth = expand(src["depths"][key], view)
-                if any(depth.get(k) != row["pose"].get(k) for k in ("zh", "en", "ja")):
+                depth = expand(src["depths"][key])
+                if depth["zh"] != row["pose"]["zh"]:
                     row["depth"] = depth
         if shot["face_id"]:
-            row["face"] = expand(src["expressions"][shot["face_id"]], view)
+            row["face"] = expand(src["expressions"][shot["face_id"]])
         if shot["light_id"]:
-            row["light"] = expand(src["lights"][shot["light_id"]], view)
+            row["light"] = expand(src["lights"][shot["light_id"]], light=True)
+            lighting = data.semantic["lights"].get(shot["light_id"], {})
+            if lighting.get("lighting"):
+                row["lighting"] = lighting["lighting"]
         full.append(row)
     looks = []
     for key, _ in clothes:

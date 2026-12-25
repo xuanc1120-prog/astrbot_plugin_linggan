@@ -80,13 +80,13 @@ def summaries(history, lib, opt):
             continue
         cols = []
         for field, keys in [
-            ("pose", ("pose",)),
-            ("frame", ("view", "frame", "composition", "method")),
-            ("emotion", ("face",)),
+            ("pose", ("pose", "facing")),
+            ("frame", ("view", "frame", "composition", "layout", "method")),
+            ("emotion", ("face", "gaze")),
             ("light", ("light",)),
         ]:
             if opt[field] != "keep":
-                cols.extend(h[k] for k in keys if h.get(k))
+                cols.extend(h[k] for k in keys if h.get(k) and isinstance(h[k], str))
         if opt["outfit"] != "keep":
             look = lib.tags["costumes"].get(h.get("outfit_id"), {})
             cols.extend(

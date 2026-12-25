@@ -17,25 +17,41 @@ def guide(routes):
     if "aiimg_generate" in routes:
         gitee = "Gitee 仅 self 拍新照时即使 mode 为 edit 也可填写，人物和参考图仍按原规则传递。"
     return (
-        "<linggan>只在已经决定拍一张 Bot 单人新照时，在同一次自拍工具调用中填写 linggan。"
-        f"按各工具原规则选择其中一个。照片草稿写入 {targets}。"
-        "草稿写全场景、时间、活动、取景、续拍要保留的细节、指定项与禁忌。"
-        "有日程时默认沿用当前时段及穿搭，用户指定只覆盖本张。没有日程按对话构思。"
-        "按人设和气氛选择等级及空间，已固定或受参考约束的项目填 keep，留白项可填 auto。"
-        "明确授权换装才选新服装，特写只写入镜部分。"
+        "<linggan>仅当已经决定调用一个原工具拍一张 Bot 单人新照时，在同一次调用中传 linggan。"
+        f"草稿写入 {targets}。你掌握完整对话，请把用户要求、禁止项、身份和参考用途、"
+        "时间地点、活动与续拍不变项写成可独立生图的草稿，超时也能直接用。"
+        "沿用日程和当天衣着，用户指定只覆盖这张。未指定的动作、眼神、构图和用光留给摄影指导，"
+        "不要把自行补写的示意细节说成用户要求。"
+        "优先给出 level、space 和已知的 detail.scene。确定或受参考约束的维度用 keep，"
+        "可发挥的用 auto。只有明确授权换装才用 free 或衣类，平时 outfit=keep。"
+        "只改一处时锁住其余维度。可用 preserve 标明必须逐字保留的草稿原文。"
+        "仅 Gitee 需要局部替换时可传 edit_span，填草稿中唯一一处可改的原文。"
+        "特写只描述入镜部分，不扩大取景。"
         + gitee
-        + "已有照片修图、合照、多张、动图、视频与纯聊天不填写。不要为灵感额外调用工具。</linggan>"
+        + "修图、合照、多张、动图、视频与纯聊天不填写。勿另调工具。</linggan>"
     )
 
 
 SCHEMA = {
     "type": "object",
-    "description": "单人新照构思和提示词优化。level 1日常/2甜蜜/3轻性感/4大胆。adult仅明确成年且着装填true。space按可用空间。省略项可由本地提供候选，不表示允许换装。keep严格保留。auto可选材。outfit仅授权时选free或指定衣类。已写入prompt的细节勿再选。",
+    "description": "Bot 单人新照。level 1日常/2甜蜜/3轻性感/4大胆。space 按可用空间。keep 锁定，auto 留给摄影指导。仅在明确许可换装时选 free 或衣类。省略项只提供建议。",
     "properties": {k: {"type": "string", "enum": list(v)} for k, v in OPTIONS.items()}
     | {
         "adult": {
             "type": "boolean",
             "description": "仅在角色明确成年且着装时填 true。明确未成年或未着装时填 false。",
+        },
+        "preserve": {
+            "type": "array",
+            "description": "可选，需逐字保留的草稿原文片段，含必要的禁止项。不要填写 ID 或链接。",
+            "items": {"type": "string", "minLength": 1, "maxLength": 100},
+            "maxItems": 6,
+        },
+        "edit_span": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "仅 Gitee 局部修改。草稿中唯一可替换的一段原文，其余逐字保留。换装请用 outfit。",
         },
         "detail": {
             "type": "object",
@@ -57,6 +73,8 @@ def _extended(tool, *, automatic=False):
     edited = copy(tool)
     edited.parameters = deepcopy(tool.parameters)
     edited.parameters["properties"][FIELD] = deepcopy(SCHEMA)
+    if tool.name != "aiimg_generate":
+        edited.parameters["properties"][FIELD]["properties"].pop("edit_span")
     if automatic:
         # A provider that validates nested arguments must also accept partial
         # input. The top-level tool's native required fields are unchanged.
@@ -157,10 +175,7 @@ def can_enrich(args, *, has_image=False):
         ):
             return False
     ids = args.get("character_ids") or []
-    if (
-        args.get("reference_character_ids")
-        or len(args.get("character_outfits") or []) > 1
-    ):
+    if len(args.get("character_outfits") or []) > 1:
         return False
     if ids and ids != ["self"]:
         return False
@@ -170,7 +185,16 @@ def can_enrich(args, *, has_image=False):
         return False
     roles = args.get("reference_roles") or []
     refs = args.get("reference_image_ids") or []
-    if refs and roles and len(refs) != len(roles):
+    mapping = args.get("reference_character_ids") or []
+    if (has_image or refs) and not roles:
+        return False
+    if refs and (len(refs) != len(roles) or any(not ref.strip() for ref in refs)):
+        return False
+    if mapping and (
+        len(mapping) != len(refs)
+        or any(owner not in ("", "self") for owner in mapping)
+        or ("self" in mapping and ids != ["self"])
+    ):
         return False
     if any(
         r not in ("clothing", "outfit", "style", "pose", "object", "background")
@@ -192,7 +216,7 @@ def can_enrich(args, *, has_image=False):
 
 def protect(args, filters, has_image):
     opts = filters.copy()
-    roles = set(r for r in args.get("reference_roles") or [] if isinstance(r, str))
+    roles = {r for r in args.get("reference_roles") or [] if isinstance(r, str)}
     refs = args.get("reference_image_ids") or []
     outfits = args.get("character_outfits") or []
     if has_image or refs or roles or any(str(v).strip() for v in outfits):

@@ -4,6 +4,7 @@ import json
 import re
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools
@@ -32,12 +33,15 @@ from .integration import (
 from .planner import Rotation, clothing_level, describe, outfits, plans
 from .preferences import (
     LABELS,
+    STRENGTHS,
     admin_confirmation,
     decode_options,
     level_cap,
     prepare,
+    strength,
     unique,
 )
+from .review import ConstraintError, assess, history_row, normalized
 from .selection import summaries
 from .storage import LibraryStore, atomic
 from .taxonomy import BUNDLED_VERSION, VERSION
@@ -55,19 +59,113 @@ def scope(event):
     return hashlib.sha256(json.dumps(ident, default=str).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class Pending:
+    adapter: object
+    scope_key: str
+    fingerprints: frozenset
+    row: dict | None
+    decision: str
+    note: str
+
+
+def fingerprint(tool, args):
+    """Handler hooks can see either the original args or filtered, edited args."""
+    props = tool.parameters["properties"]
+    fields = {k: v for k, v in args.items() if k != FIELD and k in props}
+    return hashlib.sha256(
+        json.dumps(fields, sort_keys=True, default=str).encode()
+    ).digest()
+
+
+def stopped(event):
+    return bool(
+        event.get_extra("agent_stop_requested")
+        or event.get_extra("agent_user_aborted")
+        or getattr(event, "is_stopped", lambda: False)()
+    )
+
+
 def status_of(result):
     if not result or getattr(result, "isError", False):
         return None
-    for part in getattr(result, "content", []):
-        text = getattr(part, "text", "") or ""
-        text = text.split("Store this task summary for follow-ups: ", 1)[-1].lstrip()
-        try:
-            info, _ = json.JSONDecoder().raw_decode(text)
-        except ValueError:
+    for part in getattr(result, "content", None) or []:
+        text = getattr(part, "text", None)
+        if not isinstance(text, str):
             continue
-        if isinstance(info, dict) and info.get("status") in ("accepted", "completed"):
-            return info
+        text = text.lstrip()
+        if not text.startswith("{"):
+            _, marker, text = text.partition("Store this task summary for follow-ups: ")
+            if not marker:
+                continue
+        try:
+            info, _ = json.JSONDecoder(object_pairs_hook=unique).raw_decode(
+                text.lstrip()
+            )
+        except (ValueError, RecursionError):
+            continue
+        if (
+            isinstance(info, dict)
+            and info.get("status") in ("accepted", "completed")
+            and info.get("mode") in ("edit", "selfie_ref")
+            and info.get("task_kind", "single") == "single"
+        ):
+            token = info.get("task_id") or info.get("result_image_id")
+            if type(token) in (int, str) and str(token).strip():
+                return info
     return None
+
+
+def receipt(adapter, args, result):
+    if not adapter.gitee:
+        return {"status": "completed"} if adapter.confirmed(result) else None
+    info = status_of(result)
+    if info and info["mode"] == "edit" and args.get("character_ids") != ["self"]:
+        return None
+    return info
+
+
+def submission(adapter, args, draft, props, opt, shots, clothes, result):
+    """Build a proposed update in isolation. No event, tool or history writes."""
+    i, j = result.shot, result.outfit
+    body = adapter.new_text(args, result.prompt)
+    native_look = (
+        result.garment
+        if j
+        and "character_outfits" in props
+        and adapter.gitee
+        and args.get("character_ids") == ["self"]
+        else ""
+    )
+    review = assess(
+        draft,
+        body or draft,
+        opt,
+        shots,
+        i,
+        result.sources,
+        supplementary=not adapter.gitee,
+        garment=result.garment,
+        outfit_changed=bool(native_look),
+    )
+    outfit_id = (
+        clothes[j - 1][0] if j and (native_look or result.garment not in draft) else ""
+    )
+    detail = review.describe(
+        i, j, supplementary=not adapter.gitee, outfit_adopted=bool(outfit_id)
+    )
+    if review.unchanged:
+        return {}, None, detail
+    changes = adapter.changes(args, body, native_look)
+    if not changes:
+        return {}, None, "合并后无新增内容或超长，保留原稿"
+    if j and result.garment not in changes[adapter.field]:
+        raise ConstraintError("outfit removed while merging")
+    if normalized(body) == normalized(draft):
+        changes.pop(adapter.field, None)
+    level = shots[i - 1]["level"] if i else opt["level"]
+    row = history_row(shots, review.linked, outfit_id, level)
+    return changes, row, detail
 
 
 class Linggan(Star):
@@ -89,7 +187,18 @@ class Linggan(Star):
             try:
                 saved = json.loads(self.history_file.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
-                    self.history = saved
+                    for key, rows in saved.items():
+                        if not isinstance(rows, list):
+                            continue
+                        valid = [
+                            row
+                            for row in rows
+                            if isinstance(row, dict)
+                            and isinstance(row.get("time"), (float, int))
+                            and type(row.get("level", 1)) is int
+                        ]
+                        if valid:
+                            self.history[key] = valid[-100:]
             except (OSError, ValueError):
                 self.logger.warning("历史文件读取失败，本轮从空记录开始")
         self.bridge = ScheduleBridge(self)
@@ -259,6 +368,8 @@ class Linggan(Star):
             self.logger.exception("灵感字段接入失败，保留原生图流程")
 
     def options(self, event, moment, opt, *, preview=False):
+        if opt.invalid_constraints:
+            return [], []
         key = (scope(event), preview)
         shown = self._rotations.get(key) or Rotation()
         history = self.recent(event)
@@ -269,19 +380,24 @@ class Linggan(Star):
             opt.filters[k] == "keep" for k in ("pose", "frame", "emotion", "light")
         ):
             return [], []
-        wardrobe = self.wardrobe(moment) if opt.filters["outfit"] != "keep" else []
-        clothes = outfits(
-            self.data,
-            opt,
-            moment.now.month,
-            wardrobe,
-            history,
-            style,
-            shown=shown,
-            shots=shots,
-        )
-        if not clothes and any(opt.rule(k).mandatory for k in ("style", "structure")):
-            return [], []
+        if opt.close_only:
+            clothes = []
+        else:
+            wardrobe = self.wardrobe(moment) if opt.filters["outfit"] != "keep" else []
+            clothes = outfits(
+                self.data,
+                opt,
+                moment.now.month,
+                wardrobe,
+                history,
+                style,
+                shown=shown,
+                shots=shots,
+            )
+            if not clothes and any(
+                opt.rule(k).mandatory for k in ("style", "structure")
+            ):
+                return [], []
         shown.remember(shots, clothes)
         self._rotations[key] = shown
         self._rotations.move_to_end(key)
@@ -313,7 +429,6 @@ class Linggan(Star):
             if request is None:
                 skip("未填写灵感参数" if raw is None else "灵感参数无效")
                 return
-            repaired = "level" in request.missing or "space" in request.missing
             if not single_request(tool_args):
                 skip("多张、动图、返回文件或带有透传参数")
                 return
@@ -328,16 +443,14 @@ class Linggan(Star):
                     skip("缺少自拍动作描述")
                     return
                 draft = "根据本轮要求为 Bot 拍摄一张单人新照。"
+            if not request.accepts_draft(draft) or (
+                request.edit_span and not adapter.gitee
+            ):
+                skip("保留片段或局部范围无效，保留原稿")
+                return
             if adapter.gitee:
                 if not can_enrich(dict(tool_args, prompt=draft), has_image=has_image):
                     skip("非 Bot 单人新照、修图或人物参考不明确")
-                    return
-                if (
-                    repaired
-                    and (has_image or tool_args.get("reference_image_ids"))
-                    and not tool_args.get("reference_roles")
-                ):
-                    skip("参考图用途不明，保留原始要求")
                     return
             elif has_image or mentions_other(parts, event):
                 # These tools merge quoted images and avatars internally without
@@ -349,35 +462,23 @@ class Linggan(Star):
                 return
             if event.get_extra(optimizer.USED) or not self.config.get("photo", True):
                 return
-            if (
-                event.get_extra("agent_stop_requested")
-                or event.get_extra("agent_user_aborted")
-                or getattr(event, "is_stopped", lambda: False)()
-            ):
+            if stopped(event):
                 skip("本轮已经停止")
                 return
-            source = request.source
-            request.lock(protect(tool_args, request.filters, has_image))
+            mode = strength(self.config)
+            label = f"{request.source} · {STRENGTHS[mode][0]}"
+            protected = protect(tool_args, request.filters, has_image)
+            request.lock(protected)
             if "background" in (tool_args.get("reference_roles") or []):
                 request.lock_scene()
-            opt = request.filters
+            opt = request.packet()
             data = self.data
             shots, clothes = self.options(event, moment, request)
             if not shots and not clothes:
                 skip(
-                    source
-                    + " · "
-                    + ("；".join(request.notes) or "全部保留，无待优化项")
+                    label + " · " + ("；".join(request.notes) or "全部保留，无待优化项")
                 )
                 return
-            self.logger.info(
-                "灵感优化开始 %s · %s level=%s 候选拍法=%s 备选穿搭=%s",
-                adapter.label,
-                source,
-                opt["level"],
-                len(shots),
-                len(clothes),
-            )
             scheduled = ""
             if (
                 adapter != SELFIE_IMAGE
@@ -401,7 +502,7 @@ class Linggan(Star):
                 self.context,
                 event,
                 dict(tool_args, prompt=draft),
-                request.packet(),
+                opt,
                 shots,
                 clothes,
                 self.logger,
@@ -410,95 +511,137 @@ class Linggan(Star):
                 moment=moment,
                 recent=history_notes,
                 supplementary=not adapter.gitee,
+                strength=mode,
+                settings=optimizer.Settings.read(self.config),
+                label=f"{adapter.label} · {label}",
             )
+            timing = event.get_extra(optimizer.TIMING)
+            if timing:
+                label = f"{label} · {timing}"
             if result is None:
                 skip(
-                    source
+                    label
                     + " · "
                     + (event.get_extra(optimizer.REASON) or "优化未采用，保留原稿")
                 )
                 return
-            if (
-                not self.config.get("photo", True)
-                or event.get_extra("agent_stop_requested")
-                or event.get_extra("agent_user_aborted")
-                or getattr(event, "is_stopped", lambda: False)()
-            ):
-                skip("已停止或关闭")
+            if not self.config.get("photo", True) or stopped(event):
+                skip(f"{label} · 已停止或关闭，保留原稿")
                 return
-            i, j, prompt, look = result
-            changes = adapter.changes(tool_args, prompt, look if j else "")
+            merge = (
+                adapter,
+                tool_args.copy(),
+                draft,
+                tool.parameters["properties"],
+                opt,
+                shots,
+                clothes,
+                result,
+            )
+            try:
+                if max(len(draft), len(result.prompt)) > 800:
+                    changes, row, detail = await asyncio.to_thread(submission, *merge)
+                else:
+                    changes, row, detail = submission(*merge)
+            except ConstraintError:
+                skip(f"{label} · 约束回退，保留原稿")
+                return
+            if not self.config.get("photo", True) or stopped(event):
+                skip(f"{label} · 已停止或关闭，保留原稿")
+                return
+            decision = f"{label} · {detail}"
             if not changes:
-                skip("合并后的草稿过长")
+                self.note(event, adapter.label, decision)
+                self.logger.info("灵感处理 %s · %s", adapter.label, decision)
                 return
-            shot = (
-                shots[i - 1].copy()
-                if i
-                else dict(
-                    id="",
-                    scene=opt["space"],
-                    level=opt["level"],
-                    pose="",
-                    action="",
-                    group="",
-                    frame="",
-                    view="",
-                    face="",
-                    light="",
-                    mature=False,
+
+            # AstrBot 4.28–4.30 reports the original provider arguments for
+            # direct handlers and may report edited arguments for proxies.
+            keys = frozenset(
+                (
+                    fingerprint(tool, tool_args),
+                    fingerprint(tool, {**tool_args, **changes}),
                 )
             )
-            shot["outfit_id"] = clothes[j - 1][0] if j else ""
-            tool_args.update(changes)
-            if (i or j) and adapter != FREE:
-                event.set_extra(PENDING, (adapter, shot))
-            decision = f"{source} · 优化完成 · 主方案 {i} / 穿搭 {j}"
             if adapter == FREE:
                 decision += " · 后台结果未确认"
             self.note(event, adapter.label, decision)
-            self.logger.info("灵感优化完成 %s · %s", adapter.label, decision)
+            if adapter != FREE:
+                key = scope(event)
+                event.set_extra(
+                    PENDING,
+                    Pending(
+                        adapter,
+                        key,
+                        keys,
+                        row,
+                        decision,
+                        self._decisions[key],
+                    ),
+                )
+            tool_args.update(changes)
+            self.logger.info("灵感处理 %s · %s", adapter.label, decision)
         except Exception as exc:
             self.note(event, adapter.label, "处理异常，保留原稿")
             self.logger.warning("灵感处理失败 (%s)，保留原参数", type(exc).__name__)
 
+    def remember(self, key, row, result):
+        raw = result.get("task_id") or result.get("result_image_id") or ""
+        task_id = str(raw)
+        if task_id and (
+            not re.fullmatch(r"[\w.:-]{1,160}", task_id)
+            or optimizer.SENSITIVE.search(task_id)
+        ):
+            task_id = hashlib.sha256(task_id.encode()).hexdigest()
+        rows = self.history.get(key, [])
+        if task_id and any(r.get("task") == task_id for r in rows):
+            return "重复任务，未重复记录"
+        now = time.time()
+        shot = dict(row, time=now, task=task_id)
+        updated = {
+            k: v
+            for k, v in self.history.items()
+            if v and v[-1].get("time", 0) > now - 90 * 86400
+        }
+        updated[key] = (rows + [shot])[-100:]
+        atomic(self.history_file, json.dumps(updated, ensure_ascii=False).encode())
+        self.history = updated
+        return "已记入避重历史"
+
     @filter.on_llm_tool_respond()
     async def after_image(self, event: AstrMessageEvent, tool, tool_args, tool_result):
         pending = event.get_extra(PENDING)
-        if not pending or tool.name != pending[0].tool or identify(tool) != pending[0]:
+        if (
+            not isinstance(pending, Pending)
+            or not isinstance(tool_args, dict)
+            or scope(event) != pending.scope_key
+            or identify(tool) != pending.adapter
+            or fingerprint(tool, tool_args) not in pending.fingerprints
+        ):
             return
-        adapter, shot = pending
         event.set_extra(PENDING, None)
-        if adapter.gitee:
-            result = status_of(tool_result)
-            if not result or result.get("mode") not in ("edit", "selfie_ref"):
-                return
-            if result.get("mode") == "edit" and (tool_args or {}).get(
-                "character_ids"
-            ) != ["self"]:
-                return
+        if stopped(event) or not self.config.get("photo", True):
+            status = "已停止或关闭，未记录"
         else:
-            if not adapter.confirmed(tool_result):
-                return
-            result = {"status": "completed"}
-        key = scope(event)
-        task_id = str(result.get("task_id") or result.get("result_image_id") or "")
-        rows = self.history.get(key, [])
-        if task_id and any(r.get("task") == task_id for r in rows):
-            return
-        now = time.time()
-        shot.update(time=now, task=task_id)
-        self.history[key] = (rows + [shot])[-100:]
-        self.history = {
-            k: v
-            for k, v in self.history.items()
-            if v and v[-1]["time"] > now - 90 * 86400
-        }
-        temp = self.history_file.with_suffix(".tmp")
-        temp.write_text(json.dumps(self.history, ensure_ascii=False), encoding="utf-8")
-        temp.replace(self.history_file)
-        self.logger.info(
-            "已记录自拍方案 %s，工具状态 %s", shot["id"] or "自主构思", result["status"]
-        )
+            result = receipt(pending.adapter, tool_args, tool_result)
+            if not result:
+                status = "工具未确认，未记录"
+            else:
+                status = (
+                    "工具已受理" if result["status"] == "accepted" else "工具已完成"
+                )
+                if pending.row is not None:
+                    try:
+                        status += " · " + self.remember(
+                            pending.scope_key, pending.row, result
+                        )
+                    except (ValueError, OSError, TypeError):
+                        status += " · 历史保存失败"
+                else:
+                    status += " · 无可核对候选，未记录"
+        if self._decisions.get(pending.scope_key) == pending.note:
+            self.note(event, pending.adapter.label, f"{pending.decision} · {status}")
+        self.logger.info("灵感回执 %s · %s", pending.adapter.label, status)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("灵感状态")
@@ -539,13 +682,14 @@ class Linggan(Star):
             f"自拍候选最高等级 {level_cap(self.config)} · 管理员确认成年且着装 {confirmation}\n"
             f"多维特征 {sum(len(t) for t in data.features.tags.values())} 条（本地补算 {data.features.rebuilt}） · MMR 多样性筛选\n"
             f"使用 {self.store.label} · 更新来源 {self.store.channel} · 自动更新 {policy} · 备份 {rollback}\n"
-            f"聊天自拍 {self.trigger_label()} · 每条消息最多优化一次\n"
+            f"聊天自拍 {self.trigger_label()} · 创作强度 {STRENGTHS[strength(self.config)][0]} · 每条消息最多优化一次\n"
+            f"{optimizer.Settings.read(self.config).describe()}\n"
             f"最近聊天可用工具 {available}\n"
             f"最近一次处理 {self._decisions.get(scope(event), '暂无记录（仅本次加载后）')}\n"
             f"每日穿搭 {label} · 日程读取 {self.bridge.read_status}\n"
-            f"本地时间 {moment.now:%m-%d %H:%M} · {moment.active or moment.reason}\n"
-            f"当前日程 {getattr(day, 'outfit_style', '') or '未缓存或未连接'}\n"
-            f"本会话近期已提交 {len(recent)} 次 · 上次 {last}"
+            f"本地时间 {moment.now:%m-%d %H:%M} · {moment.reason}\n"
+            f"当前日程 {'有穿搭缓存' if getattr(day, 'outfit', '') else '未缓存或未连接'}\n"
+            f"本会话近期避重记录 {len(recent)} 条 · 上次 {last}"
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -566,7 +710,7 @@ class Linggan(Star):
             return
         request = prepare(raw, self.config, preview=True)
         valid, _, details = decode_options(raw)
-        ignored = (set(raw) - set(valid)) - {"adult", "detail"}
+        ignored = (set(raw) - set(valid)) - {"adult", "detail", "preserve", "edit_span"}
         if "detail" in raw and (
             not isinstance(raw["detail"], dict) or len(details) != len(raw["detail"])
         ):
@@ -582,7 +726,7 @@ class Linggan(Star):
         level = "、".join(request.choices["level"]) or "无"
         missing = "、".join(LABELS[k][0] for k in request.missing) or "无"
         lines = [
-            f"灵感库 v{VERSION} · 本地试拍 · {request.source}",
+            f"灵感库 v{VERSION} · 本地试拍 · {request.source} · {STRENGTHS[strength(self.config)][0]}",
             "不调用模型、不出图、不计入实拍历史",
             f"可用等级 {level} · 缺省项 {missing}",
             state(moment),
@@ -598,7 +742,7 @@ class Linggan(Star):
                 + ("（未授权换装时沿用原穿搭）" if request.offer_only else "")
             )
             lines.extend(f"{i}. {desc}" for i, (_, desc) in enumerate(clothes, 1))
-        else:
+        elif not request.close_only:
             lines.append("保留原穿搭")
         if not shots and not clothes:
             lines.append("实拍时将沿用原稿，不请求优化。")

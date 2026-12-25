@@ -2,7 +2,7 @@
   "photo": {
     "type": "bool",
     "description": "聊天自拍灵感",
-    "hint": "当前聊天模型结合本轮消息、草稿、候选原文和相关日程优化自拍提示词。关闭不影响试拍和每日穿搭。",
+    "hint": "文字模型结合本轮消息、草稿、候选素材和相关日程优化自拍提示词。关闭不影响试拍和每日穿搭。",
     "default": true
   },
   "force_selfie": {
@@ -10,6 +10,33 @@
     "description": "自拍时自动提供灵感",
     "hint": "LLM 调用单人自拍工具后，保留有效参数并在本地补齐缺项。关闭时须指定等级和空间。两种模式每条消息最多额外调用一次模型，可能计费。",
     "default": false
+  },
+  "creative_strength": {
+    "type": "string",
+    "description": "创作强度",
+    "options": ["light", "deep", "creative"],
+    "labels": ["轻度润色", "深度优化", "创意重构"],
+    "default": "creative",
+    "hint": "默认创意重构，在允许范围内优先变化机位、姿态和光影。仅完整正文参考中文 150～250、280～420、400～600 字符，特写和局部修改可更短。此项不提级、不授权换装，每条消息仍最多额外请求一次文字优化。"
+  },
+  "optimizer_provider_id": {
+    "type": "string",
+    "description": "优化模型",
+    "_special": "select_provider",
+    "required": false,
+    "default": "",
+    "hint": "留空跟随当前会话的聊天模型。可单独选择已配置的文字模型，仅用于改写自拍提示词。所选服务会收到本轮消息、草稿、候选和相关日程文本。失败时保留原稿，不自动切换服务。"
+  },
+  "optimizer_timeout_seconds": {
+    "type": "int",
+    "description": "优化超时时间（秒）",
+    "default": 90,
+    "slider": {
+      "min": 15,
+      "max": 300,
+      "step": 1
+    },
+    "hint": "等待文字优化的上限，默认 90 秒，可设 15～300 秒。超时后直接用原稿继续出图，灵感库不重试。模型服务或宿主可能更早超时。"
   },
   "max_level": {
     "type": "int",

@@ -638,6 +638,10 @@ def describe(plan):
         )
         if plan.get(k)
     ]
+    if plan.get("layout") and not plan.get("composition"):
+        parts.append(plan["layout"])
+    if plan.get("outfit_id"):
+        parts.append("已选穿搭")
     return " · ".join(parts) or "自主构思"
 
 

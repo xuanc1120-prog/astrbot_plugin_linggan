@@ -1,9 +1,10 @@
 name: astrbot_plugin_linggan
 display_name: 灵感库 · 日程穿搭与自拍
 author: xuanc1120-prog
-version: "v1.2.2"
+repo: https://github.com/xuanc1120-prog/astrbot_plugin_linggan
+version: "v1.3.1"
 astrbot_version: ">=4.28.2,<5"
 category: media
 tags: [自拍, 穿搭, 日程, 摄影]
-short_desc: 从本地素材库挑选自拍动作、穿搭和光影，按偏好补齐缺项。
-desc: 内置 1,785 条文字素材，支持 7 项基础偏好、12 个高级维度、本地试拍、素材独立更新和回滚。兼容八款自拍插件，日程联动可选。
+short_desc: 三档自拍创作强度，支持独立优化模型和自定义等待时间，保留续拍要求。
+desc: 内置 1,785 条文字素材，支持 7 项基础偏好、12 个高级维度、正文变化与采纳摘要、本地试拍、素材独立更新和回滚。兼容八款自拍插件，日程联动可选。
